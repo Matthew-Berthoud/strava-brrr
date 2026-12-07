@@ -1,15 +1,21 @@
+import argparse
 import csv
 import json
 import os
-from datetime import date, datetime
+import re
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from stravalib import unit_helper
+from stravalib import exc, unit_helper
 from stravalib.client import Client
 
 TOKENS_FILE = "tokens.json"
+TIMEZONE = ZoneInfo("US/Eastern")
+EXPORT_DATE_FORMAT = "%b %d, %Y, %I:%M:%S %p"
 CSV_FILE = "export.csv"
 BRRR_CSV_HEADERS = [
     "Activity Date",
@@ -126,7 +132,25 @@ def auth():
     print("✅ Successfully saved tokens. Continuing to script...")
 
 
-def get_data():
+@dataclass
+class Activity:
+    start_date_local: date
+    sport_type: str
+    moving_seconds: float
+    distance_m: float
+    elevation_m: float
+
+
+def prompt_start_date() -> datetime:
+    start_day = "0"
+    while not start_day.isnumeric() or int(start_day) < 1 or int(start_day) > 31:
+        start_day = input(
+            "1️⃣ What day of January would you like to start from? (number 1-31) "
+        )
+    return datetime(date.today().year, 1, int(start_day), tzinfo=TIMEZONE)
+
+
+def load_from_api(after: datetime) -> list[Activity]:
     load_dotenv()
     with open(TOKENS_FILE, "r") as f:
         tokens = json.load(f)
@@ -137,17 +161,79 @@ def get_data():
         token_expires=tokens["expires_at"],
     )
 
-    start_day = "0"
-    while not start_day.isnumeric() or int(start_day) < 1 or int(start_day) > 31:
-        start_day = input(
-            "1️⃣ What day of January would you like to start from? (number 1-31) "
+    try:
+        raw = list(client.get_activities(after=after, limit=1000))
+    except exc.Fault as e:
+        if "Inactive" not in str(e):
+            raise
+        print(
+            "❌ Strava says your API application is inactive.\n"
+            "   Strava now requires the app owner to have a Strava subscription to use the API.\n"
+            "   Either subscribe and re-run, or use your free Strava data export instead:\n"
+            "     uv run main.py --export path/to/activities.csv\n"
+            "   (see the README for how to get activities.csv)"
         )
+        sys.exit(1)
 
-    today = date.today()
-    y = today.year
-    after = datetime(y, 1, int(start_day), tzinfo=ZoneInfo("US/Eastern"))
-    activities = client.get_activities(after=after, limit=1000)
+    return [
+        Activity(
+            start_date_local=a.start_date_local.date(),
+            sport_type=a.sport_type.root if a.sport_type else "",
+            moving_seconds=float(a.moving_time or 0),
+            distance_m=float(a.distance or 0),
+            elevation_m=float(a.total_elevation_gain or 0),
+        )
+        for a in raw
+        if a.start_date_local is not None
+    ]
 
+
+def _to_float(value: str) -> float:
+    value = value.strip().replace(",", "")
+    return float(value) if value else 0.0
+
+
+def load_from_export(path: str, after: datetime) -> list[Activity]:
+    """Read activities.csv from Strava's "Download your data" archive."""
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+
+        def col(name: str, last: bool = False) -> int:
+            # The export repeats some headers (e.g. Distance): the first copy is in
+            # display units, the last copy is raw meters/seconds.
+            idxs = [i for i, h in enumerate(header) if h.strip() == name]
+            if not idxs:
+                raise ValueError(f"Column '{name}' not found in {path}")
+            return idxs[-1] if last else idxs[0]
+
+        date_i = col("Activity Date")
+        type_i = col("Activity Type")
+        moving_i = col("Moving Time", last=True)
+        dist_i = col("Distance", last=True)
+        elev_i = col("Elevation Gain", last=True)
+
+        activities = []
+        for row in reader:
+            if not row:
+                continue
+            started = (
+                datetime.strptime(row[date_i], EXPORT_DATE_FORMAT)
+                .replace(tzinfo=timezone.utc)
+                .astimezone(TIMEZONE)
+            )
+            if started < after:
+                continue
+            activities.append(
+                Activity(
+                    start_date_local=started.date(),
+                    # "Virtual Ride" / "E-Bike Ride" -> "VirtualRide" / "EBikeRide"
+                    sport_type=re.sub(r"[^A-Za-z0-9]", "", row[type_i]),
+                    moving_seconds=_to_float(row[moving_i]),
+                    distance_m=_to_float(row[dist_i]),
+                    elevation_m=_to_float(row[elev_i]),
+                )
+            )
     return activities
 
 
@@ -162,7 +248,7 @@ def coerce_activity_type(activity_type) -> str | None:
     return None
 
 
-def save_data(activities):
+def save_data(activities: list[Activity]):
     rows = []
 
     for a in activities:
@@ -170,13 +256,15 @@ def save_data(activities):
         if activity_type is None:
             continue
 
+        # unit_helper.miles() on a bare float just labels it as miles, so tag as meters first
+        miles = unit_helper.meters(a.distance_m).to("mi").magnitude
         brrr_activity = {
             "Activity Date": a.start_date_local.strftime("%Y-%m-%d"),
-            "Elevation Gain": f"{unit_helper.meters(a.total_elevation_gain).magnitude} meters",
-            "Activity Time": format_time(a.moving_time),
+            "Elevation Gain": f"{round(a.elevation_m, 1)} meters",
+            "Activity Time": format_time(a.moving_seconds),
             "Activity Type": activity_type,
             "Comment": "outside",
-            "Distance in Miles": f"{round(unit_helper.miles(a.distance).magnitude, 2)} miles",
+            "Distance in Miles": f"{round(miles, 2)} miles",
         }
         rows.append(brrr_activity)
 
@@ -189,8 +277,21 @@ def save_data(activities):
 
 
 def main():
-    auth()
-    data = get_data()
+    parser = argparse.ArgumentParser(
+        description="Export Strava activities to a Backyard Brrr CSV."
+    )
+    parser.add_argument(
+        "--export",
+        metavar="ACTIVITIES_CSV",
+        help="path to activities.csv from Strava's data export (skips the Strava API)",
+    )
+    args = parser.parse_args()
+
+    if args.export:
+        data = load_from_export(args.export, prompt_start_date())
+    else:
+        auth()
+        data = load_from_api(prompt_start_date())
     save_data(data)
 
 
