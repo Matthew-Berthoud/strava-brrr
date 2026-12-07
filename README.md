@@ -6,7 +6,6 @@ Just follow the steps below...
 
 ## Prerequisites
 
-- `python`: `brew install pyenv && pyenv install`
 - `uv`: `brew install uv`
 - Strava Account with activities that you want to upload
 
