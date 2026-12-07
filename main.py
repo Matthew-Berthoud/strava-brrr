@@ -5,7 +5,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
@@ -219,7 +219,7 @@ def load_from_export(path: str, after: datetime) -> list[Activity]:
                 continue
             started = (
                 datetime.strptime(row[date_i], EXPORT_DATE_FORMAT)
-                .replace(tzinfo=timezone.utc)
+                .replace(tzinfo=UTC)
                 .astimezone(TIMEZONE)
             )
             if started < after:
