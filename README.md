@@ -25,7 +25,7 @@ Just follow the steps below...
 There are two ways to get your activities out of Strava:
 
 - **Option A: Strava API.** Fast but Strava now requires a **paid Strava subscription** for API apps.
-- **Option B: Strava data export.** Free, no API setup, but you request a new archive from Strava each time.
+- **Option B: Strava data export.** Free, no API setup, but you request a new archive from Strava each time. Can take hours to show up in your email.
 
 ### Option A: Exporting with the Strava API
 
